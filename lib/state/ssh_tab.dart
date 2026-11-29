@@ -10,6 +10,7 @@ import 'package:xterm/xterm.dart';
 
 import '../models/session_config.dart';
 import '../services/app_store.dart';
+import '../services/command_suggest.dart';
 import '../services/ssh/port_forwarder.dart';
 import '../services/ssh/server_monitor.dart';
 import '../services/ssh/sftp_service.dart';
@@ -211,8 +212,8 @@ class SshTab extends AppTab {
       // 可选：为常见命令启用彩色输出（很多服务器 root 的 shell 默认未开启）。
       // 同时为 bash 设置彩色提示符（绿色 用户@主机、蓝色 路径），
       // 让真实连接的观感与设置里的预览一致。
-      // 行首空格可避免写入带 ignorespace 的历史；命令回显由 _sendHidden 在本地隐藏，
-      // 不用 clear，以免清掉登录时的欢迎信息。
+      // 行首空格可避免写入带 ignorespace 的历史，未开启时由 history -d 删掉这一条；
+      // 命令回显由 _sendHidden 在本地隐藏，不用 clear，以免清掉登录时的欢迎信息。
       if (store.settings.terminalColorHelper) {
         Future.delayed(const Duration(milliseconds: 500), () {
           _sendHidden(
@@ -222,6 +223,8 @@ class SshTab extends AppTab {
             " alias egrep='egrep --color=auto'; alias fgrep='fgrep --color=auto';"
             " if [ -n \"\$BASH_VERSION\" ]; then"
             " PS1='\\[\\e[1;32m\\]\\u@\\h\\[\\e[0m\\]:\\[\\e[1;34m\\]\\w\\[\\e[0m\\]\\\$ ';"
+            " if shopt -oq history; then case \":\$HISTCONTROL:\" in *ignorespace*|*ignoreboth*) ;;"
+            " *) history -d \$(history 1 | awk '{print \$1}') 2>/dev/null;; esac; fi;"
             " fi;",
           );
         });
@@ -314,6 +317,8 @@ class SshTab extends AppTab {
     sftp = null;
     _conn?.closeAll();
     _conn = null;
+    remoteHistory = const [];
+    _remoteHistoryLoad = null;
   }
 
   Uint8List _encode(String s) =>
@@ -380,7 +385,7 @@ class SshTab extends AppTab {
     for (final r in data.runes) {
       if (r == 13) {
         final line = _typedLine.toString();
-        if (!_typedLineDirty && line.trim().isNotEmpty) store.addHistory(line);
+        if (!_typedLineDirty) remember(line);
         _typedLine.clear();
         _typedLineDirty = false;
       } else if (r == 127 || r == 8) {
@@ -400,12 +405,49 @@ class SshTab extends AppTab {
     }
   }
 
+  /// 本标签发送过的命令（最新在前）。服务器的历史文件要等 shell 退出才写入，联想时用它补上。
+  final List<String> recentCommands = [];
+
+  /// 服务器上的 shell 历史（最新在前），首次使用命令联想时读取，重连后重新读取。
+  List<String> remoteHistory = const [];
+  Future<void>? _remoteHistoryLoad;
+
+  void remember(String line) {
+    final c = line.trim();
+    if (c.isEmpty) return;
+    store.addHistory(c);
+    recentCommands
+      ..remove(c)
+      ..insert(0, c);
+    if (recentCommands.length > 500) recentCommands.removeLast();
+  }
+
+  Future<void> loadRemoteHistory() => _remoteHistoryLoad ??= _readRemoteHistory();
+
+  Future<void> _readRemoteHistory() async {
+    final c = client;
+    if (c == null || c.isClosed) {
+      _remoteHistoryLoad = null;
+      return;
+    }
+    const script = r'for f in "$HOME/.bash_history" "$HOME/.zsh_history" '
+        r'"$HOME/.local/share/fish/fish_history"; do '
+        r'[ -r "$f" ] && tail -n 3000 "$f"; done; true';
+    try {
+      final bytes = await c.run(script, stderr: false).timeout(const Duration(seconds: 10));
+      final text = isGbk
+          ? gbk.decode(bytes)
+          : utf8.decode(bytes, allowMalformed: true);
+      if (client == c) remoteHistory = parseShellHistory(text);
+    } catch (_) {}
+  }
+
   /// 从命令输入框或快捷命令发送文本到终端。
   void sendText(String text, {bool recordHistory = false}) {
     if (status != TabStatus.connected) return;
     if (recordHistory) {
       for (final line in text.split(RegExp(r'[\r\n]+'))) {
-        store.addHistory(line);
+        remember(line);
       }
     }
     _shell?.write(_encode(text));

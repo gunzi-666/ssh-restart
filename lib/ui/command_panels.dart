@@ -7,11 +7,13 @@ import 'package:provider/provider.dart';
 
 import '../models/session_config.dart';
 import '../services/app_store.dart';
+import '../services/command_suggest.dart';
 import '../state/ssh_tab.dart';
 import '../state/tabs_controller.dart';
 import 'widgets/common.dart';
 
 /// 终端下方的命令输入框：回车发送，Shift+回车换行，↑↓ 翻历史，可同时发送到所有会话。
+/// 输入时联想当前服务器的历史命令、快捷命令和本地历史。
 class CommandInputBar extends StatefulWidget {
   const CommandInputBar({super.key, required this.tab});
   final SshTab tab;
@@ -21,17 +23,97 @@ class CommandInputBar extends StatefulWidget {
 }
 
 class _CommandInputBarState extends State<CommandInputBar> {
+  static const _itemHeight = 28.0;
+  static const _maxVisible = 8;
+
   final _ctrl = TextEditingController();
   late final _focus = FocusNode(onKeyEvent: _onKey);
+  final _fieldKey = GlobalKey();
+  final _link = LayerLink();
+  final _portal = OverlayPortalController();
+  final _listCtrl = ScrollController();
   bool _toAll = false;
   int _histIndex = -1;
+  List<CommandSuggestion> _items = const [];
+  int _sel = -1;
+
+  @override
+  void initState() {
+    super.initState();
+    _focus.addListener(_onFocus);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    _focus.dispose();
+    _listCtrl.dispose();
+    super.dispose();
+  }
+
+  void _onFocus() {
+    if (!_focus.hasFocus) {
+      _hideSuggest();
+      return;
+    }
+    widget.tab.loadRemoteHistory().then((_) {
+      if (mounted && _portal.isShowing) _updateSuggest();
+    });
+  }
+
+  void _updateSuggest() {
+    final text = _ctrl.text;
+    final store = context.read<AppStore>();
+    final tab = widget.tab;
+    final items = text.contains('\n')
+        ? const <CommandSuggestion>[]
+        : suggestCommands(
+            text,
+            server: [...tab.recentCommands, ...tab.remoteHistory],
+            quick: store.quickCommands,
+            local: store.history,
+          );
+    setState(() {
+      _items = items;
+      _sel = -1;
+    });
+    if (items.isEmpty) {
+      _portal.hide();
+    } else {
+      _portal.show();
+      if (_listCtrl.hasClients) _listCtrl.jumpTo(0);
+    }
+  }
+
+  void _hideSuggest() {
+    if (_portal.isShowing) _portal.hide();
+    _sel = -1;
+  }
+
+  void _accept(CommandSuggestion s) {
+    _setText(s.command);
+    setState(_hideSuggest);
+    _focus.requestFocus();
+  }
+
+  void _moveSel(int delta) {
+    final n = _items.length;
+    setState(() => _sel = _sel < 0 ? (delta > 0 ? 0 : n - 1) : (_sel + delta) % n);
+    if (!_listCtrl.hasClients) return;
+    final top = _sel * _itemHeight;
+    final view = _listCtrl.position.viewportDimension;
+    if (top < _listCtrl.offset) {
+      _listCtrl.jumpTo(top);
+    } else if (top + _itemHeight > _listCtrl.offset + view) {
+      _listCtrl.jumpTo(top + _itemHeight - view);
+    }
+  }
 
   void _send() {
     final text = _ctrl.text;
     if (text.trim().isEmpty) return;
-    final store = context.read<AppStore>();
     for (final line in text.split('\n')) {
-      store.addHistory(line);
+      widget.tab.remember(line);
     }
     final payload = '${text.replaceAll('\n', '\r')}\r';
     if (_toAll) {
@@ -41,12 +123,38 @@ class _CommandInputBarState extends State<CommandInputBar> {
     }
     _ctrl.clear();
     _histIndex = -1;
+    setState(_hideSuggest);
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent e) {
     if (e is! KeyDownEvent && e is! KeyRepeatEvent) return KeyEventResult.ignored;
+    final key = e.logicalKey;
+    if (_portal.isShowing && _items.isNotEmpty) {
+      if (key == LogicalKeyboardKey.arrowDown) {
+        _moveSel(1);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowUp) {
+        _moveSel(-1);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.tab) {
+        _accept(_items[_sel < 0 ? 0 : _sel]);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.escape) {
+        setState(_hideSuggest);
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.enter &&
+          _sel >= 0 &&
+          !HardwareKeyboard.instance.isShiftPressed) {
+        _accept(_items[_sel]);
+        return KeyEventResult.handled;
+      }
+    }
     final hist = context.read<AppStore>().history;
-    if (e.logicalKey == LogicalKeyboardKey.enter &&
+    if (key == LogicalKeyboardKey.enter &&
         !HardwareKeyboard.instance.isShiftPressed) {
       _send();
       return KeyEventResult.handled;
@@ -97,6 +205,129 @@ class _CommandInputBarState extends State<CommandInputBar> {
     }
   }
 
+  Widget _suggestOverlay(BuildContext context) {
+    final box = _fieldKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize) return const SizedBox.shrink();
+    final screen = MediaQuery.sizeOf(context);
+    final top = box.localToGlobal(Offset.zero).dy;
+    // 输入框在屏幕上半部分（移动端布局）时向下弹出。
+    final below = top < screen.height / 2;
+    final room = (below ? screen.height - top - box.size.height : top) - 40;
+    final listHeight = (_items.length.clamp(1, _maxVisible) * _itemHeight)
+        .clamp(_itemHeight, room < _itemHeight ? _itemHeight : room);
+    return Positioned(
+      width: box.size.width,
+      child: CompositedTransformFollower(
+        link: _link,
+        showWhenUnlinked: false,
+        targetAnchor: below ? Alignment.bottomLeft : Alignment.topLeft,
+        followerAnchor: below ? Alignment.topLeft : Alignment.bottomLeft,
+        offset: Offset(0, below ? 4 : -4),
+        child: TextFieldTapRegion(child: _suggestList(listHeight.toDouble())),
+      ),
+    );
+  }
+
+  Widget _suggestList(double height) {
+    final cs = Theme.of(context).colorScheme;
+    final q = _ctrl.text.trim().toLowerCase();
+    const mono = TextStyle(
+        fontSize: 12.5, fontFamily: 'monospace', fontFamilyFallback: ['Consolas', 'Menlo']);
+    return Material(
+      elevation: 6,
+      color: cs.surfaceContainerHigh,
+      borderRadius: BorderRadius.circular(6),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            height: height,
+            child: ListView.builder(
+              controller: _listCtrl,
+              itemExtent: _itemHeight,
+              itemCount: _items.length,
+              itemBuilder: (context, i) {
+                final s = _items[i];
+                final one = s.command.replaceAll(RegExp(r'\s*\n\s*'), ' ⏎ ');
+                final at = one.toLowerCase().indexOf(q);
+                final (tag, color, tip) = switch (s.source) {
+                  SuggestSource.server => ('服务器', cs.primary, '这台服务器上执行过的命令'),
+                  SuggestSource.quick => ('快捷', Colors.amber.shade700, '快捷命令'),
+                  SuggestSource.local => ('本地', cs.onSurfaceVariant, '本地记录的历史命令（所有服务器）'),
+                };
+                return Material(
+                  color: i == _sel ? cs.primary.withValues(alpha: 0.16) : Colors.transparent,
+                  child: InkWell(
+                    onTap: () => _accept(s),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Row(
+                        children: [
+                          Tooltip(
+                            message: tip,
+                            child: Container(
+                              width: 42,
+                              padding: const EdgeInsets.symmetric(vertical: 1),
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                color: color.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(tag,
+                                  style: TextStyle(
+                                      fontSize: 10.5, color: color, fontWeight: FontWeight.w600)),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text.rich(
+                              at < 0 || q.isEmpty
+                                  ? TextSpan(text: one)
+                                  : TextSpan(children: [
+                                      TextSpan(text: one.substring(0, at)),
+                                      TextSpan(
+                                        text: one.substring(at, at + q.length),
+                                        style: TextStyle(
+                                            color: cs.primary, fontWeight: FontWeight.w700),
+                                      ),
+                                      TextSpan(text: one.substring(at + q.length)),
+                                    ]),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: mono,
+                            ),
+                          ),
+                          if (s.label.isNotEmpty)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 8),
+                              child: Text(s.label,
+                                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant)),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            decoration: BoxDecoration(
+              border: Border(top: BorderSide(color: cs.outlineVariant)),
+            ),
+            child: Text(
+              '↑↓ 选择　Tab / 回车 填入　Esc 关闭',
+              style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Container(
@@ -107,16 +338,25 @@ class _CommandInputBarState extends State<CommandInputBar> {
       child: Row(
         children: [
           Expanded(
-            child: TextField(
-              controller: _ctrl,
-              focusNode: _focus,
-              minLines: 1,
-              maxLines: 4,
-              style: const TextStyle(fontSize: 13, fontFamily: 'monospace',
-                  fontFamilyFallback: ['Consolas', 'Menlo']),
-              decoration: InputDecoration(
-                hintText: _toAll ? '命令将发送到所有已连接的会话' : '输入命令，回车发送（Shift+回车换行，↑↓ 历史）',
-                contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+            child: OverlayPortal(
+              controller: _portal,
+              overlayChildBuilder: _suggestOverlay,
+              child: CompositedTransformTarget(
+                link: _link,
+                child: TextField(
+                  key: _fieldKey,
+                  controller: _ctrl,
+                  focusNode: _focus,
+                  minLines: 1,
+                  maxLines: 4,
+                  onChanged: (_) => _updateSuggest(),
+                  style: const TextStyle(fontSize: 13, fontFamily: 'monospace',
+                      fontFamilyFallback: ['Consolas', 'Menlo']),
+                  decoration: InputDecoration(
+                    hintText: _toAll ? '命令将发送到所有已连接的会话' : '输入命令，回车发送（Shift+回车换行，↑↓ 历史）',
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  ),
+                ),
               ),
             ),
           ),
@@ -264,17 +504,39 @@ class _QuickCommandPanelState extends State<QuickCommandPanel> {
   String? _selected;
   String? _lastTapId;
   DateTime? _lastTapAt;
+  final _query = TextEditingController();
+  String _q = '';
 
   static bool get _desktop =>
       Platform.isWindows || Platform.isLinux || Platform.isMacOS;
 
+  bool get _searching => _q.isNotEmpty;
+
+  @override
+  void dispose() {
+    _query.dispose();
+    super.dispose();
+  }
+
+  bool _matches(QuickCommand c) =>
+      c.name.toLowerCase().contains(_q) ||
+      c.command.toLowerCase().contains(_q) ||
+      c.group.toLowerCase().contains(_q);
+
+  /// 搜索时只列出有匹配命令的分组，并全部展开。
   List<_Row> _rows(List<String> groups, Map<String, List<QuickCommand>> byGroup) => [
-        for (final g in groups) ...[
-          (group: g, cmd: null),
-          if (!_collapsed.contains(g))
-            for (final c in byGroup[g]!) (group: g, cmd: c),
-        ],
+        for (final g in groups)
+          if (!_searching || byGroup[g]!.isNotEmpty) ...[
+            (group: g, cmd: null),
+            if (_searching || !_collapsed.contains(g))
+              for (final c in byGroup[g]!) (group: g, cmd: c),
+          ],
       ];
+
+  void _clearSearch() => setState(() {
+        _query.clear();
+        _q = '';
+      });
 
   void _toggle(String g) => setState(
       () => _collapsed.contains(g) ? _collapsed.remove(g) : _collapsed.add(g));
@@ -378,16 +640,16 @@ class _QuickCommandPanelState extends State<QuickCommandPanel> {
   }
 
   Widget _dragWrap(int index, Widget child) => _desktop
-      ? ReorderableDragStartListener(index: index, child: child)
-      : ReorderableDelayedDragStartListener(index: index, child: child);
+      ? ReorderableDragStartListener(index: index, enabled: !_searching, child: child)
+      : ReorderableDelayedDragStartListener(index: index, enabled: !_searching, child: child);
 
   Widget _groupRow(AppStore store, String g, int count, int index) {
     final cs = Theme.of(context).colorScheme;
-    final open = !_collapsed.contains(g);
+    final open = _searching || !_collapsed.contains(g);
     return _dragWrap(
       index,
       InkWell(
-        onTap: () => _toggle(g),
+        onTap: _searching ? null : () => _toggle(g),
         onSecondaryTapUp: (d) => _groupMenu(store, g, d.globalPosition),
         onLongPress: _desktop ? null : () => _groupMenu(store, g, Offset.zero),
         child: Padding(
@@ -480,7 +742,7 @@ class _QuickCommandPanelState extends State<QuickCommandPanel> {
     final groups = store.quickCommandGroups;
     final byGroup = <String, List<QuickCommand>>{for (final g in groups) g: []};
     for (final c in store.quickCommands) {
-      byGroup[c.group]!.add(c);
+      if (!_searching || _matches(c)) byGroup[c.group]!.add(c);
     }
     final rows = _rows(groups, byGroup);
     final allCollapsed = groups.isNotEmpty && groups.every(_collapsed.contains);
@@ -495,12 +757,39 @@ class _QuickCommandPanelState extends State<QuickCommandPanel> {
           ),
           child: Row(
             children: [
-              const SizedBox(width: 6),
+              const SizedBox(width: 2),
               Expanded(
-                child: Text(
-                  _desktop ? '双击发送，拖动调整顺序' : '点按选中，长按拖动排序',
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                child: SizedBox(
+                  height: 26,
+                  child: CallbackShortcuts(
+                    bindings: {
+                      const SingleActivator(LogicalKeyboardKey.escape): _clearSearch,
+                    },
+                    child: TextField(
+                      controller: _query,
+                      style: const TextStyle(fontSize: 12.5),
+                      onChanged: (v) => setState(() => _q = v.trim().toLowerCase()),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: _desktop ? '搜索（双击发送，拖动排序）' : '搜索（长按拖动排序）',
+                        hintStyle: TextStyle(fontSize: 11.5, color: cs.onSurfaceVariant),
+                        contentPadding: const EdgeInsets.symmetric(vertical: 6),
+                        prefixIcon: const Icon(Icons.search, size: 16),
+                        prefixIconConstraints: const BoxConstraints(minWidth: 28),
+                        suffixIcon: _searching
+                            ? IconButton(
+                                tooltip: '清除',
+                                iconSize: 14,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints.tightFor(width: 24, height: 24),
+                                icon: const Icon(Icons.close),
+                                onPressed: _clearSearch,
+                              )
+                            : null,
+                        suffixIconConstraints: const BoxConstraints(minWidth: 24),
+                      ),
+                    ),
+                  ),
                 ),
               ),
               IconButton(
@@ -508,8 +797,10 @@ class _QuickCommandPanelState extends State<QuickCommandPanel> {
                 iconSize: 17,
                 visualDensity: VisualDensity.compact,
                 icon: Icon(allCollapsed ? Icons.unfold_more : Icons.unfold_less),
-                onPressed: () => setState(() =>
-                    allCollapsed ? _collapsed.clear() : _collapsed.addAll(groups)),
+                onPressed: _searching
+                    ? null
+                    : () => setState(() =>
+                        allCollapsed ? _collapsed.clear() : _collapsed.addAll(groups)),
               ),
               IconButton(
                 tooltip: '添加快速命令',
@@ -528,8 +819,9 @@ class _QuickCommandPanelState extends State<QuickCommandPanel> {
         ),
         Expanded(
           child: rows.isEmpty
-              ? const Center(
-                  child: Text('点击右上角 + 添加常用命令', style: TextStyle(fontSize: 12)))
+              ? Center(
+                  child: Text(_searching ? '没有匹配的快捷命令' : '点击右上角 + 添加常用命令',
+                      style: const TextStyle(fontSize: 12)))
               : ReorderableListView.builder(
                   buildDefaultDragHandles: false,
                   itemExtent: 30,
